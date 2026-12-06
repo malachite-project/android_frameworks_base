@@ -1911,6 +1911,9 @@ public class DisplayModeDirector {
         // changeable and low power mode off. After initialization, these states will
         // be updated from the same handler thread.
         private int mDefaultDisplayState = Display.STATE_UNKNOWN;
+        // The default display's lowest refresh rate, asked for while it dozes (AOD).
+        // Read from the Display outside mLock, in updateDefaultDisplayState().
+        private volatile float mDozeRefreshRate = 0f;
         private boolean mRefreshRateChangeable = false;
         private boolean mLowPowerModeEnabled = false;
 
@@ -2534,6 +2537,22 @@ public class DisplayModeDirector {
                 mVotesStorage.updateGlobalVote(Vote.PRIORITY_FLICKER_REFRESH_RATE_SWITCH, null);
                 return;
             }
+            if (Display.isDozeState(mDefaultDisplayState) && mDozeRefreshRate > 0f) {
+                // AOD brightness is below every low-zone threshold, so the zone vote
+                // would hold the always-on display at the peak rate, switching
+                // disabled, for hours. Ask for the lowest rate instead, at the
+                // flicker priority, so a forced peak (user minimum) still wins. Voted
+                // when doze starts, while the doze UI still draws, so SurfaceFlinger
+                // applies it before DOZE_SUSPEND stops composition.
+                mVotesStorage.updateGlobalVote(Vote.PRIORITY_FLICKER_REFRESH_RATE,
+                        Vote.forPhysicalRefreshRates(0f, mDozeRefreshRate));
+                mVotesStorage.updateGlobalVote(Vote.PRIORITY_FLICKER_REFRESH_RATE_SWITCH, null);
+                if (mLoggingEnabled) {
+                    Slog.d(TAG, "Display dozing (state=" + mDefaultDisplayState
+                            + "), voting " + mDozeRefreshRate + " Hz");
+                }
+                return;
+            }
             Vote refreshRateVote = null;
             Vote refreshRateSwitchingVote = null;
 
@@ -2607,6 +2626,14 @@ public class DisplayModeDirector {
                 return;
             }
 
+            float lowest = 0f;
+            for (Display.Mode mode : display.getSupportedModes()) {
+                if (lowest == 0f || mode.getRefreshRate() < lowest) {
+                    lowest = mode.getRefreshRate();
+                }
+            }
+            mDozeRefreshRate = lowest;
+
             setDefaultDisplayState(display.getState());
         }
 
@@ -2618,8 +2645,16 @@ public class DisplayModeDirector {
             }
 
             if (mDefaultDisplayState != state) {
+                boolean wasDozing = Display.isDozeState(mDefaultDisplayState);
                 mDefaultDisplayState = state;
                 updateSensorStatus();
+                if (wasDozing || Display.isDozeState(state)) {
+                    // Entering doze votes the lowest rate; leaving it restores the
+                    // brightness-based votes.
+                    synchronized (mLock) {
+                        updateFlickerRefreshRateVotes();
+                    }
+                }
             }
         }
 
